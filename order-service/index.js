@@ -6,16 +6,14 @@ const { Pool } = pkg;
 const app = express();
 app.use(express.json());
 
-// ---------- DB ----------
 const db = new Pool({
   host: "localhost",
   user: "postgres",
-  password: "Karabuk1471!",
+  password: "x!",
   database: "postgres",
   port: 5432,
 });
 
-// ---------- Kafka ----------
 const kafka = new Kafka({
   clientId: "order-service",
   brokers: ["localhost:9092"],
@@ -24,21 +22,19 @@ const kafka = new Kafka({
 const consumer = kafka.consumer({ groupId: "order-group" });
 const producer = kafka.producer();
 
-// ---------- DB INIT ----------
 await db.query(`
 CREATE TABLE IF NOT EXISTS orders(
   id SERIAL PRIMARY KEY,
-  product_id INT,
-  status TEXT
+  product_id INT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TIMESTAMP DEFAULT NOW()
 );
 `);
 
-// ---------- Kafka Consumer & Producer Logic ----------
 async function runService() {
   await consumer.connect();
   await producer.connect();
 
-  // Hem ürün olaylarını hem de sipariş sonuçlarını (başarı/hata) dinliyoruz
   await consumer.subscribe({
     topics: ["product-events", "order-events"],
     fromBeginning: true,
@@ -51,7 +47,6 @@ async function runService() {
       const data = JSON.parse(message.value.toString());
       console.log(`📩 [${topic}] EVENT GELDİ:`, data);
 
-      // 1. ÜRÜN OLUŞTUĞUNDA
       if (data.event === "PRODUCT_CREATED") {
         const productId = data.data.id;
         await db.query("INSERT INTO orders(product_id, status) VALUES($1,$2)", [
@@ -75,10 +70,8 @@ async function runService() {
         );
       }
 
-      // 2. STOK YETERSİZLİĞİ (HATA MESAJI GELDİĞİNDE)
       if (data.event === "ORDER_FAILED") {
         const productId = data.data.productId;
-        // Siparişi iptal et
         await db.query(
           "UPDATE orders SET status = $1 WHERE product_id = $2 AND status = $3",
           ["CANCELLED", productId, "CREATED"],
@@ -88,7 +81,6 @@ async function runService() {
         );
       }
 
-      // 3. ÜRÜN SİLİNDİĞİNDE
       if (data.event === "PRODUCT_DELETED") {
         const productId = data.data.productId || data.data.id;
         await db.query("DELETE FROM orders WHERE product_id=$1", [productId]);
@@ -99,27 +91,23 @@ async function runService() {
 
 runService().catch(console.error);
 
-// ---------- API ----------
 app.get("/orders", async (req, res) => {
   const r = await db.query("SELECT * FROM orders ORDER BY id DESC");
   res.json(r.rows);
 });
-// ---------- CANCEL ORDER API ----------
 app.post("/order/cancel", async (req, res) => {
   const { orderId, productId, quantity } = req.body;
 
   try {
-    // 1. Kendi DB'mizde siparişi iptal et
-    const result = await db.query(
-      "UPDATE orders SET status = $1 WHERE id = $2 RETURNING *",
-      ["CANCELLED", orderId]
-    );
+  const result = await db.query(
+  "UPDATE orders SET status = $1 WHERE id = $2 RETURNING *",
+  ["CANCELLED", orderId]
+);
 
     if (result.rowCount === 0) {
       return res.status(404).json({ error: "Sipariş bulunamadı" });
     }
 
-    // 2. Kafka'ya Product Service'in anlayacağı "İade" mesajını fırlat
     await producer.send({
       topic: "order-events",
       messages: [
